@@ -140,3 +140,62 @@ describe('IPv6 CIDR allow/deny behavior', () => {
     await expect(ssrf.url('google-v6')).rejects.toThrow(/IP blacklisted/)
   })
 })
+
+describe('Concurrent ssrf.url() calls keep their own state', () => {
+  // Resolve some hosts after a delay, like a real DNS lookup that takes time
+  function setDelayedLookups (map) {
+    const dns = require('dns')
+    dns.lookup.mockImplementation((host, options, cb) => {
+      const entry = map[host]
+      if (!entry) return cb(new Error('mock NXDOMAIN'))
+      const out = entry.ips.map(a => ({ address: a, family: a.includes(':') ? 6 : 4 }))
+      setTimeout(() => cb(null, out), entry.delay || 0)
+    })
+  }
+
+  test('a blocked URL validated during another call\'s DNS lookup is not returned by that call', async () => {
+    setDelayedLookups({ 'slow.attacker.test': { ips: ['93.184.215.14'], delay: 50 } })
+    const a = ssrf.url('http://slow.attacker.test/x')
+    const b = ssrf.url('http://127.0.0.1:6379/admin')
+    await expect(b).rejects.toThrow(/Private\/Reserved IP/)
+    await expect(a).resolves.toBe('http://slow.attacker.test/x')
+  })
+
+  test('two slow calls each return their own URL', async () => {
+    setDelayedLookups({
+      'one.example': { ips: ['1.1.1.1'], delay: 40 },
+      'two.example': { ips: ['8.8.8.8'], delay: 10 }
+    })
+    const results = await Promise.all([
+      ssrf.url('http://one.example/a'),
+      ssrf.url('http://two.example/b')
+    ])
+    expect(results).toEqual(['http://one.example/a', 'http://two.example/b'])
+  })
+
+  test('a slow call that resolves to a private IP stays blocked while another call is allowed', async () => {
+    setDelayedLookups({
+      'internal.example': { ips: ['10.0.0.5'], delay: 40 },
+      'public.example': { ips: ['1.1.1.1'], delay: 0 }
+    })
+    const a = ssrf.url('http://internal.example/')
+    const b = ssrf.url('http://public.example/')
+    await expect(b).resolves.toBe('http://public.example/')
+    await expect(a).rejects.toThrow(/Private\/Reserved IP/)
+  })
+
+  test('options() called during a lookup does not change the in-flight call', async () => {
+    setDelayedLookups({ 'slow.example': { ips: ['1.1.1.1'], delay: 30 } })
+    const a = ssrf.url('http://slow.example/path')
+    ssrf.options({ path: false, blacklistHosts: ['slow.example'] })
+    await expect(a).resolves.toBe('http://slow.example/path')
+    await expect(ssrf.url('http://slow.example/path')).rejects.toThrow(/Hostname blacklisted/)
+  })
+
+  test('options() without path keeps the earlier path setting', async () => {
+    setLookupResponses({ 'example.com': ['1.1.1.1'] })
+    ssrf.options({ path: false })
+    ssrf.options({ blacklistHosts: ['evil.com'] })
+    await expect(ssrf.url('http://example.com/x')).resolves.toBe('http://example.com')
+  })
+})
